@@ -9,6 +9,9 @@ import boto3
 from botocore.exceptions import NoCredentialsError, ClientError
 from flask import Flask, jsonify
 from dotenv import load_dotenv
+from opentelemetry import propagate, trace
+from opentelemetry.instrumentation.utils import suppress_instrumentation
+from opentelemetry.trace import SpanKind, Status, StatusCode
 
 # Configura o logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -41,6 +44,26 @@ except NoCredentialsError:
 except Exception as e:
     log.critical(f"Erro ao inicializar o Boto3: {e}")
     sys.exit(1)
+
+tracer = trace.get_tracer(__name__)
+SQS_QUEUE_NAME = SQS_QUEUE_URL.rstrip("/").rsplit("/", 1)[-1]
+
+
+def extract_trace_context(message):
+    """ Lê o contexto de trace que o evaluation-service grava na mensagem, 
+    para o processamento continuar o mesmo trace. """
+    carrier = {
+        name: attr["StringValue"]
+        for name, attr in message.get("MessageAttributes", {}).items()
+        if attr.get("DataType") == "String" and "StringValue" in attr
+    }
+    return propagate.extract(carrier)
+
+
+def mark_span_error(error):
+    span = trace.get_current_span()
+    span.record_exception(error)
+    span.set_status(Status(StatusCode.ERROR, str(error)))
 
 
 def ensure_dynamodb_table():
@@ -137,13 +160,16 @@ def process_message(message):
             ReceiptHandle=message['ReceiptHandle']
         )
         
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as e:
+        mark_span_error(e)
         log.error(f"Erro ao decodificar JSON da mensagem ID: {message['MessageId']}")
         # Não deleta a mensagem, pode ser uma "poison pill"
     except ClientError as e:
+        mark_span_error(e)
         log.error(f"Erro do Boto3 (DynamoDB ou SQS) ao processar {message['MessageId']}: {e}")
         # Não deleta a mensagem, tenta novamente
     except Exception as e:
+        mark_span_error(e)
         log.error(f"Erro inesperado ao processar {message['MessageId']}: {e}")
         # Não deleta a mensagem, tenta novamente
 
@@ -153,12 +179,13 @@ def sqs_worker_loop():
     log.info("Iniciando o worker SQS...")
     while True:
         try:
-            # Long-polling: espera até 20s por mensagens
-            response = sqs_client.receive_message(
-                QueueUrl=SQS_QUEUE_URL,
-                MaxNumberOfMessages=10,  # Processa em lotes de até 10
-                WaitTimeSeconds=20
-            )
+            with suppress_instrumentation():
+                response = sqs_client.receive_message(
+                    QueueUrl=SQS_QUEUE_URL,
+                    MaxNumberOfMessages=10,
+                    WaitTimeSeconds=20,
+                    MessageAttributeNames=["All"]
+                )
             
             messages = response.get('Messages', [])
             if not messages:
@@ -168,7 +195,18 @@ def sqs_worker_loop():
             log.info(f"Recebidas {len(messages)} mensagens.")
             
             for message in messages:
-                process_message(message)
+                with tracer.start_as_current_span(
+                    f"{SQS_QUEUE_NAME} process",
+                    context=extract_trace_context(message),
+                    kind=SpanKind.CONSUMER,
+                    attributes={
+                        "messaging.system": "aws_sqs",
+                        "messaging.operation.type": "process",
+                        "messaging.destination.name": SQS_QUEUE_NAME,
+                        "messaging.message.id": message["MessageId"],
+                    },
+                ):
+                    process_message(message)
                 
         except ClientError as e:
             log.error(f"Erro do Boto3 no loop principal do SQS: {e}")
