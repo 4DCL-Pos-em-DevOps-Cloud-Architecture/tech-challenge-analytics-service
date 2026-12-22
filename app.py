@@ -50,7 +50,7 @@ SQS_QUEUE_NAME = SQS_QUEUE_URL.rstrip("/").rsplit("/", 1)[-1]
 
 
 def extract_trace_context(message):
-    """ Lê o contexto de trace que o evaluation-service grava na mensagem, 
+    """ Lê o contexto de trace que o evaluation-service grava na mensagem,
     para o processamento continuar o mesmo trace. """
     carrier = {
         name: attr["StringValue"]
